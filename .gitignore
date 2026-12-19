@@ -1,0 +1,12 @@
+# Local environment and secrets
+.env
+.env.*
+.venv/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Generated reports may contain private comments
+held-for-review.org

@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Reto Hubmann <https://github.com/steckerhalter>
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Fetch YouTube comments held for review, classify their sentiment with DeepSeek,
+and write the result to an org-mode file.
+
+Usage:
+    ./ytheld --auth
+    ./ytheld VIDEO_ID
+    ./ytheld --channel-id CHANNEL_ID
+
+Required environment:
+    DEEPSEEK_API_KEY       DeepSeek API key
+
+For YouTube, either set YOUTUBE_ACCESS_TOKEN (an access token with the
+youtube.force-ssl scope), or set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET
+from a "Desktop app" OAuth client. In the latter case the script reads the
+refresh token from ~/.config/ytheld/refresh-token (or
+$XDG_CONFIG_HOME/ytheld/refresh-token) and refreshes it automatically. If no
+saved refresh token exists, the script runs the browser authorization flow and
+saves a new one. YOUTUBE_REFRESH_TOKEN can be used as an explicit override.
+`./ytheld --auth` runs that authorization flow directly.
+
+Optional environment:
+    DEEPSEEK_MODEL     (default: deepseek-chat)
+    DEEPSEEK_BASE_URL  (default: https://api.deepseek.com)
+"""
+
+import argparse
+import base64
+import datetime
+import hashlib
+import http.server
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+
+SENTIMENTS = ("positive", "neutral", "negative")
+YOUTUBE_API = "https://www.googleapis.com/youtube/v3/commentThreads"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
+
+
+def http_json(url, headers=None, data=None, timeout=60, retries=4):
+    """Perform an HTTP request and return the decoded JSON response."""
+    payload = json.dumps(data).encode("utf-8") if data is not None else None
+    headers = dict(headers or {})
+    if payload is not None:
+        headers.setdefault("Content-Type", "application/json")
+    method = "POST" if payload is not None else "GET"
+
+    last_error = None
+    for attempt in range(retries):
+        request = urllib.request.Request(url, data=payload, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8", "replace")
+            last_error = RuntimeError(f"HTTP {error.code} for {url}: {body[:600]}")
+            if error.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_error
+        except urllib.error.URLError as error:
+            last_error = RuntimeError(f"Network error for {url}: {error}")
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_error
+    raise last_error
+
+
+def http_form_json(url, fields, timeout=60):
+    """POST application/x-www-form-urlencoded data and return decoded JSON."""
+    request = urllib.request.Request(
+        url,
+        data=urllib.parse.urlencode(fields).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:600]
+        raise RuntimeError(f"HTTP {error.code} for {url}: {detail}")
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"Network error for {url}: {error}")
+
+
+def refresh_token_path():
+    config_home = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
+    return os.path.join(os.path.expanduser(config_home), "ytheld", "refresh-token")
+
+
+def read_saved_refresh_token():
+    path = refresh_token_path()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        sys.exit(f"Failed to read YouTube refresh token from {path}: {error}")
+    return token or None
+
+
+def save_refresh_token(token):
+    path = refresh_token_path()
+    directory = os.path.dirname(path)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(token + "\n")
+        os.chmod(path, 0o600)
+    except OSError as error:
+        sys.exit(f"Failed to save YouTube refresh token to {path}: {error}")
+    return path
+
+
+def refresh_access_token(client_id, client_secret, refresh_token):
+    response = http_form_json(
+        TOKEN_URL,
+        {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        },
+    )
+    return response["access_token"]
+
+
+def youtube_access_token():
+    token = os.environ.get("YOUTUBE_ACCESS_TOKEN")
+    if token:
+        return token
+
+    client_id = os.environ.get("YOUTUBE_CLIENT_ID")
+    client_secret = os.environ.get("YOUTUBE_CLIENT_SECRET")
+    refresh_token = os.environ.get("YOUTUBE_REFRESH_TOKEN") or read_saved_refresh_token()
+
+    if not refresh_token:
+        if not (client_id and client_secret):
+            sys.exit(
+                "No YouTube refresh token found. Create an OAuth client of type "
+                '"Desktop app" in Google Cloud Console (with YouTube Data API v3 '
+                "enabled and the youtube.force-ssl scope), then set "
+                "YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and rerun; the "
+                "script will authorize automatically."
+            )
+        print(
+            "No YouTube refresh token found; starting OAuth authorization...",
+            file=sys.stderr,
+        )
+        refresh_token = run_auth_flow()
+
+    if not (client_id and client_secret):
+        sys.exit(
+            "A YouTube refresh token was found, but YOUTUBE_CLIENT_ID and "
+            "YOUTUBE_CLIENT_SECRET are not set; both are needed to refresh it."
+        )
+
+    try:
+        return refresh_access_token(client_id, client_secret, refresh_token)
+    except (RuntimeError, KeyError) as error:
+        sys.exit(f"Failed to refresh YouTube access token: {error}")
+
+
+def run_auth_flow():
+    """Run the loopback OAuth flow, save the refresh token, and return it."""
+    client_id = os.environ.get("YOUTUBE_CLIENT_ID")
+    client_secret = os.environ.get("YOUTUBE_CLIENT_SECRET")
+    if not (client_id and client_secret):
+        sys.exit(
+            "Set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET (from a "
+            '"Desktop app" OAuth client), then run --auth again.'
+        )
+
+    code_verifier = secrets.token_urlsafe(64)
+    code_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    state = secrets.token_urlsafe(24)
+    done = threading.Event()
+    result = {}
+
+    class CallbackHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/":
+                self.send_response(404)
+                self.end_headers()
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            result["code"] = (query.get("code") or [None])[0]
+            result["state"] = (query.get("state") or [None])[0]
+            result["error"] = (query.get("error") or [None])[0]
+            ok = bool(result["code"]) and not result["error"]
+            message = (
+                "Authorization complete. You can close this tab."
+                if ok
+                else "Authorization failed. You can close this tab."
+            )
+            body = f"<!doctype html><html><body><p>{message}</p></body></html>"
+            self.send_response(200 if ok else 400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body.encode("utf-8"))))
+            self.end_headers()
+            self.wfile.write(body.encode("utf-8"))
+            done.set()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CallbackHandler)
+    redirect_uri = f"http://127.0.0.1:{server.server_address[1]}/"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": YOUTUBE_SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+    }
+    auth_url = AUTH_URL + "?" + urllib.parse.urlencode(params)
+    print(f"Opening this URL in your browser:\n{auth_url}", file=sys.stderr)
+    try:
+        webbrowser.open(auth_url)
+    except Exception:
+        pass
+
+    try:
+        if not done.wait(300):
+            sys.exit("Timed out waiting for Google authorization.")
+    finally:
+        server.shutdown()
+
+    if result.get("error"):
+        sys.exit(f"Google authorization failed: {result['error']}")
+    if result.get("state") != state:
+        sys.exit("Authorization state mismatch; please retry.")
+
+    try:
+        tokens = http_form_json(
+            TOKEN_URL,
+            {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code": result["code"],
+                "code_verifier": code_verifier,
+                "grant_type": "authorization_code",
+                "redirect_uri": redirect_uri,
+            },
+        )
+    except RuntimeError as error:
+        sys.exit(f"Failed to exchange authorization code: {error}")
+
+    refresh_token = tokens.get("refresh_token")
+    if not refresh_token:
+        sys.exit(
+            "Google did not return a refresh token. Remove this app's access "
+            "from your Google account and run --auth again."
+        )
+    path = save_refresh_token(refresh_token)
+    print(f"Saved YouTube refresh token to {path}.", file=sys.stderr)
+    return refresh_token
+
+
+def fetch_held_comments(video_id, channel_id, token):
+    """Return all comments whose moderation status is heldForReview."""
+    comments = []
+    page_token = None
+    while True:
+        params = {
+            "part": "snippet",
+            "maxResults": "100",
+            "moderationStatus": "heldForReview",
+        }
+        if video_id:
+            params["videoId"] = video_id
+        else:
+            params["allThreadsRelatedToChannelId"] = channel_id
+        if page_token:
+            params["pageToken"] = page_token
+
+        data = http_json(
+            YOUTUBE_API + "?" + urllib.parse.urlencode(params),
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        for item in data.get("items", []):
+            top_level = item.get("snippet", {}).get("topLevelComment", {})
+            snippet = top_level.get("snippet", {})
+            comments.append(
+                {
+                    "id": top_level.get("id") or item.get("id", ""),
+                    "author": snippet.get("authorDisplayName", "unknown"),
+                    "text": snippet.get("textOriginal") or snippet.get("textDisplay", ""),
+                    "published_at": snippet.get("publishedAt", ""),
+                    "video_id": item.get("snippet", {}).get("videoId", video_id or ""),
+                }
+            )
+
+        page_token = data.get("nextPageToken")
+        if not page_token:
+            break
+    return comments
+
+
+def classify_comment(text, api_key, model, base_url):
+    """Ask DeepSeek for the sentiment of one comment."""
+    if not text.strip():
+        return "neutral"
+
+    system_prompt = (
+        "You classify the sentiment of a single YouTube comment. "
+        "Answer with a JSON object only: "
+        '{"sentiment": "positive" | "neutral" | "negative"}. '
+        "positive = praise, agreement, thanks, enthusiasm; "
+        "negative = criticism, anger, complaints, hostility; "
+        "neutral = questions, factual statements, or comments without a clear polarity."
+    )
+    body = {
+        "model": model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": text[:8000]},
+        ],
+    }
+    data = http_json(
+        base_url.rstrip("/") + "/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        data=body,
+    )
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError(f"Unexpected DeepSeek response: {json.dumps(data)[:600]}")
+
+    label = ""
+    try:
+        parsed = json.loads(content)
+        label = str(parsed.get("sentiment", "")).strip().lower()
+    except (json.JSONDecodeError, AttributeError):
+        pass
+    if label not in SENTIMENTS:
+        lower = content.lower()
+        for candidate in SENTIMENTS:
+            if candidate in lower:
+                label = candidate
+                break
+    return label if label in SENTIMENTS else "neutral"
+
+
+def org_text(text):
+    """Protect comment text inside an org example block."""
+    lines = []
+    for line in text.splitlines():
+        if line.startswith(("*", "#+", ",")):
+            line = "," + line
+        lines.append(line)
+    return "\n".join(lines) if lines else "(empty)"
+
+
+def write_org(comments, path, source):
+    now = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    lines = [
+        "#+TITLE: Held for review comments",
+        f"#+DATE: {now}",
+        f"#+SOURCE: {source}",
+        "#+STARTUP: showeverything",
+        "",
+    ]
+
+    for sentiment in SENTIMENTS:
+        group = [c for c in comments if c["sentiment"] == sentiment]
+        lines.append(f"* {sentiment} ({len(group)})")
+        lines.append(":PROPERTIES:")
+        if sentiment == "negative":
+            lines.append(":VISIBILITY: folded")
+        lines.append(":END:")
+        lines.append("")
+        if not group:
+            lines.append("No comments.")
+            lines.append("")
+            continue
+        for comment in group:
+            date = comment["published_at"][:10]
+            lines.append(f"** {comment['author']} ({date})")
+            lines.append(":PROPERTIES:")
+            lines.append(f":COMMENT_ID: {comment['id']}")
+            lines.append(":END:")
+            lines.append("#+begin_example")
+            lines.append(org_text(comment["text"]))
+            lines.append("#+end_example")
+            lines.append("")
+
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines).rstrip() + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Fetch held-for-review YouTube comments, classify sentiment via DeepSeek, write an org file."
+    )
+    parser.add_argument("video_id", nargs="?", help="YouTube video ID (e.g. dQw4w9WgXcQ)")
+    parser.add_argument(
+        "--auth",
+        action="store_true",
+        help='Authorize with Google and save a YouTube refresh token, then exit',
+    )
+    parser.add_argument(
+        "--channel-id",
+        help="Fetch held-for-review comments across all videos of this channel (instead of VIDEO_ID)",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="held-for-review.org",
+        help="Output org file (default: held-for-review.org)",
+    )
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
+        help="DeepSeek model (default: deepseek-chat)",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+        help="DeepSeek API base URL (default: https://api.deepseek.com)",
+    )
+    args = parser.parse_args()
+
+    if args.auth:
+        run_auth_flow()
+        return
+
+    if not args.video_id and not args.channel_id:
+        parser.error("provide a VIDEO_ID or --channel-id")
+    if args.video_id and args.channel_id:
+        parser.error("use either VIDEO_ID or --channel-id, not both")
+
+    api_key = os.environ.get("DEEPSEEK_API_KEY")
+    if not api_key:
+        sys.exit("Missing DEEPSEEK_API_KEY environment variable.")
+    token = youtube_access_token()
+
+    try:
+        comments = fetch_held_comments(args.video_id, args.channel_id, token)
+    except RuntimeError as error:
+        sys.exit(f"Failed to fetch YouTube comments: {error}")
+
+    print(f"Fetched {len(comments)} held-for-review comment(s).", file=sys.stderr)
+    for index, comment in enumerate(comments, 1):
+        print(f"[{index}/{len(comments)}] classifying...", file=sys.stderr)
+        try:
+            comment["sentiment"] = classify_comment(
+                comment["text"], api_key, args.model, args.base_url
+            )
+        except RuntimeError as error:
+            sys.exit(f"Failed to classify comment {comment['id']}: {error}")
+
+    source = (
+        f"https://www.youtube.com/watch?v={args.video_id}"
+        if args.video_id
+        else f"channel: {args.channel_id}"
+    )
+    write_org(comments, args.output, source)
+
+    counts = {s: sum(1 for c in comments if c["sentiment"] == s) for s in SENTIMENTS}
+    print(
+        "Wrote {path} (positive {p}, neutral {n}, negative {g}).".format(
+            path=args.output,
+            p=counts["positive"],
+            n=counts["neutral"],
+            g=counts["negative"],
+        ),
+        file=sys.stderr,
+    )
+
+
+if __name__ == "__main__":
+    main()
