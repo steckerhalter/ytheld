@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Reto Hubmann <https://github.com/steckerhalter>
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Fetch YouTube comments held for review, classify their sentiment with DeepSeek,
-and write the result to an org-mode file.
+"""Fetch YouTube comments held for review, rate their sentiment and
+constructiveness with DeepSeek, and write the result to an org-mode file. Video
+transcripts are fetched when available and used as context for the ratings. The
+positive/neutral/negative category is derived from the weighted scores.
 
 Usage:
     ./ytheld --auth
     ./ytheld VIDEO_ID
     ./ytheld --channel-id CHANNEL_ID
+    ./ytheld --approve-comment COMMENT_ID
+    ./ytheld --reject-comment COMMENT_ID
 
 Required environment:
     DEEPSEEK_API_KEY       DeepSeek API key
@@ -30,9 +34,11 @@ import argparse
 import base64
 import datetime
 import hashlib
+import html
 import http.server
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -43,7 +49,15 @@ import urllib.request
 import webbrowser
 
 SENTIMENTS = ("positive", "neutral", "negative")
+SENTIMENT_WEIGHT = 0.5
+CONSTRUCTIVENESS_WEIGHT = 0.5
+NEGATIVE_MAX_SCORE = 3
+NEUTRAL_MAX_SCORE = 7
 YOUTUBE_API = "https://www.googleapis.com/youtube/v3/commentThreads"
+YOUTUBE_COMMENTS_API = "https://www.googleapis.com/youtube/v3/comments"
+YOUTUBE_VIDEOS_API = "https://www.googleapis.com/youtube/v3/videos"
+YOUTUBE_CAPTIONS_API = "https://www.googleapis.com/youtube/v3/captions"
+MAX_TRANSCRIPT_CHARS = 100_000
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 YOUTUBE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
@@ -63,6 +77,57 @@ def http_json(url, headers=None, data=None, timeout=60, retries=4):
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8", "replace")
+            last_error = RuntimeError(f"HTTP {error.code} for {url}: {body[:600]}")
+            if error.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_error
+        except urllib.error.URLError as error:
+            last_error = RuntimeError(f"Network error for {url}: {error}")
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_error
+    raise last_error
+
+
+def http_text(url, headers=None, timeout=60, retries=4):
+    """Perform a GET request and return the decoded response body."""
+    headers = dict(headers or {})
+    last_error = None
+    for attempt in range(retries):
+        request = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8", "replace")
+            last_error = RuntimeError(f"HTTP {error.code} for {url}: {body[:600]}")
+            if error.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_error
+        except urllib.error.URLError as error:
+            last_error = RuntimeError(f"Network error for {url}: {error}")
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_error
+    raise last_error
+
+
+def http_no_content(url, method="POST", headers=None, timeout=60, retries=4):
+    """Perform a request whose success response has no body."""
+    headers = dict(headers or {})
+    last_error = None
+    for attempt in range(retries):
+        request = urllib.request.Request(url, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                response.read()
+                return
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", "replace")
             last_error = RuntimeError(f"HTTP {error.code} for {url}: {body[:600]}")
@@ -286,6 +351,43 @@ def run_auth_flow():
     return refresh_token
 
 
+def normalize_comment_ids(values):
+    comment_ids = []
+    for value in values or []:
+        for part in value.split(","):
+            part = part.strip()
+            if part and part not in comment_ids:
+                comment_ids.append(part)
+    return comment_ids
+
+
+def set_moderation_status(comment_ids, moderation_status, token):
+    for start in range(0, len(comment_ids), 50):
+        chunk = comment_ids[start : start + 50]
+        params = {"id": ",".join(chunk), "moderationStatus": moderation_status}
+        http_no_content(
+            YOUTUBE_COMMENTS_API
+            + "/setModerationStatus?"
+            + urllib.parse.urlencode(params),
+            headers={"Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+
+
+def approve_comments(comment_ids, token):
+    """Approve comments and remove them from heldForReview."""
+    set_moderation_status(comment_ids, "published", token)
+    for comment_id in comment_ids:
+        print(f"Approved comment {comment_id}", file=sys.stderr)
+
+
+def reject_comments(comment_ids, token):
+    """Reject comments, hiding them from the channel or video."""
+    set_moderation_status(comment_ids, "rejected", token)
+    for comment_id in comment_ids:
+        print(f"Rejected comment {comment_id}", file=sys.stderr)
+
+
 def fetch_held_comments(video_id, channel_id, token):
     """Return all comments whose moderation status is heldForReview."""
     comments = []
@@ -326,26 +428,233 @@ def fetch_held_comments(video_id, channel_id, token):
     return comments
 
 
-def classify_comment(text, api_key, model, base_url):
-    """Ask DeepSeek for the sentiment of one comment."""
-    if not text.strip():
+def fetch_video_titles(video_ids, token):
+    """Map video IDs to their titles using videos.list (up to 50 per request)."""
+    titles = {}
+    ids = sorted({video_id for video_id in video_ids if video_id})
+    for start in range(0, len(ids), 50):
+        chunk = ids[start : start + 50]
+        params = {"part": "snippet", "id": ",".join(chunk)}
+        data = http_json(
+            YOUTUBE_VIDEOS_API + "?" + urllib.parse.urlencode(params),
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        for item in data.get("items", []):
+            titles[item["id"]] = item.get("snippet", {}).get("title", "")
+    return titles
+
+
+def choose_caption_track(tracks, preferred_lang):
+    """Pick a caption track, preferring preferred_lang and non-ASR tracks."""
+    wanted = (preferred_lang or "").lower()
+
+    def matches(track):
+        language = (track.get("snippet", {}).get("language") or "").lower()
+        return bool(wanted) and (language == wanted or language.startswith(wanted + "-"))
+
+    if wanted:
+        for track in tracks:
+            if matches(track) and track.get("snippet", {}).get("trackKind") != "asr":
+                return track
+        for track in tracks:
+            if matches(track):
+                return track
+    for track in tracks:
+        if track.get("snippet", {}).get("trackKind") != "asr":
+            return track
+    return tracks[0]
+
+
+def srt_to_text(caption_data):
+    """Convert SRT (or VTT) caption text to plain text."""
+    lines = []
+    for raw_line in caption_data.splitlines():
+        line = raw_line.strip()
+        if not line or line.isdigit() or "-->" in line:
+            continue
+        if line.startswith(("WEBVTT", "NOTE")):
+            continue
+        line = re.sub(r"<[^>]+>", "", line)
+        line = html.unescape(line).strip()
+        if not line:
+            continue
+        if lines and lines[-1] == line:
+            continue
+        lines.append(line)
+    return " ".join(lines)
+
+
+def fetch_video_transcript(video_id, token, preferred_lang):
+    params = {"part": "snippet", "videoId": video_id}
+    data = http_json(
+        YOUTUBE_CAPTIONS_API + "?" + urllib.parse.urlencode(params),
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    tracks = data.get("items", [])
+    if not tracks:
+        return ""
+    track = choose_caption_track(tracks, preferred_lang)
+    track_id = track.get("id")
+    if not track_id:
+        return ""
+    downloaded = http_text(
+        YOUTUBE_CAPTIONS_API
+        + "/"
+        + urllib.parse.quote(track_id, safe="")
+        + "?tfmt=srt",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    return srt_to_text(downloaded)[:MAX_TRANSCRIPT_CHARS]
+
+
+def fetch_video_transcripts(video_ids, token, preferred_lang):
+    """Return a mapping of video ID to transcript text; missing tracks map to ''."""
+    transcripts = {}
+    for video_id in sorted({video_id for video_id in video_ids if video_id}):
+        try:
+            transcripts[video_id] = fetch_video_transcript(
+                video_id, token, preferred_lang
+            )
+        except RuntimeError as error:
+            print(
+                f"Warning: could not fetch transcript for {video_id}: {error}",
+                file=sys.stderr,
+            )
+            transcripts[video_id] = ""
+    return transcripts
+
+
+def clamp_score(value, default=5):
+    """Coerce a score to an integer in the 1-10 range."""
+    if isinstance(value, bool):
+        return default
+    try:
+        score = int(float(value) + 0.5)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(10, score))
+
+
+def weighted_score(sentiment_score, constructiveness_score):
+    """Combine the two scores using the configured weights and round half up."""
+    combined = (
+        SENTIMENT_WEIGHT * sentiment_score
+        + CONSTRUCTIVENESS_WEIGHT * constructiveness_score
+    )
+    return int(combined + 0.5)
+
+
+def category_from_scores(sentiment_score, constructiveness_score):
+    score = weighted_score(sentiment_score, constructiveness_score)
+    if score <= NEGATIVE_MAX_SCORE:
+        return "negative"
+    if score <= NEUTRAL_MAX_SCORE:
         return "neutral"
+    return "positive"
+
+
+def rate_comment(
+    text, api_key, model, base_url, video_title="", transcript=""
+):
+    """Ask DeepSeek for sentiment and constructiveness scores for one comment."""
+    if not text.strip():
+        return 5, 5
 
     system_prompt = (
-        "You classify the sentiment of a single YouTube comment. "
+        "You rate a single YouTube comment toward the video, its creator, or "
+        "its subject on two independent integer scales from 1 to 10. "
+        "Use the video title and transcript (when provided) in the user message "
+        "as context for what the comment is responding to. "
+        "The transcript may be automatic, imperfect, or truncated. "
+        "Rate the commenter's stance, not the mood of the video or its topic. "
+        "A score of 1/1 (sentiment/constructiveness) is the worst possible "
+        "comment and 10/10 is the best possible. "
+        "sentiment_score: 1 = extremely negative or hostile; 2-3 = negative; "
+        "4-6 = neutral or mixed; 7-8 = positive; 9-10 = extremely positive. "
+        "constructiveness_score: 1 = not constructive at all; 2-3 = dismissive "
+        "or low-value; 4-6 = ordinary or mildly useful; 7-8 = useful specific "
+        "feedback or insight; 9-10 = highly actionable or insightful. "
+        "Constructiveness is independent of sentiment: criticism can be "
+        "constructive, and praise can be unconstructive. "
+        "Context matters: a comment that shifts away from the topic to a "
+        "personal dismissal of the creator—for example, implying the creator "
+        "should stop talking and go do something else such as 'enjoy nature'—"
+        "is a hidden ad hominem. Give such comments a low sentiment score and "
+        "a low constructiveness score even when the words look neutral or "
+        "friendly. "
+        "Do not default short or off-topic comments to middle scores merely "
+        "because they lack obvious negative words. "
         "Answer with a JSON object only: "
-        '{"sentiment": "positive" | "neutral" | "negative"}. '
-        "positive = praise, agreement, thanks, enthusiasm; "
-        "negative = criticism, anger, complaints, hostility; "
-        "neutral = questions, factual statements, or comments without a clear polarity."
+        '{"sentiment_score": <integer 1-10>, '
+        '"constructiveness_score": <integer 1-10>}.'
     )
+    context = []
+    if video_title:
+        context.append(f"Video title: {video_title}")
+    if transcript:
+        context.append(f"Video transcript:\n{transcript}")
+    context.append(f"Comment:\n{text[:8000]}")
+    user_content = "\n\n".join(context)
+    example_messages = [
+        {
+            "role": "user",
+            "content": (
+                "Video title: Where do the differences in our bibles come "
+                "from? (1/10)\n\n"
+                "Comment:\nPeople. People and only people. Enjoy nature"
+            ),
+        },
+        {
+            "role": "assistant",
+            "content": '{"sentiment_score": 2, "constructiveness_score": 1}',
+        },
+        {
+            "role": "user",
+            "content": "Video title: Building a bookshelf\n\nComment:\nWhat wood did you use?",
+        },
+        {
+            "role": "assistant",
+            "content": '{"sentiment_score": 5, "constructiveness_score": 7}',
+        },
+        {
+            "role": "user",
+            "content": (
+                "Video title: Building a bookshelf\n\nComment:\nThe audio is "
+                "a bit quiet; normalizing to -14 LUFS would help."
+            ),
+        },
+        {
+            "role": "assistant",
+            "content": '{"sentiment_score": 4, "constructiveness_score": 9}',
+        },
+        {
+            "role": "user",
+            "content": "Video title: Building a bookshelf\n\nComment:\nThank you, this was really helpful!",
+        },
+        {
+            "role": "assistant",
+            "content": '{"sentiment_score": 9, "constructiveness_score": 6}',
+        },
+        {
+            "role": "user",
+            "content": (
+                "Video title: Building a bookshelf\n\nComment:\nI love how "
+                "confidently you explain something you clearly know nothing about."
+            ),
+        },
+        {
+            "role": "assistant",
+            "content": '{"sentiment_score": 2, "constructiveness_score": 1}',
+        },
+    ]
     body = {
         "model": model,
         "temperature": 0,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": text[:8000]},
+            *example_messages,
+            {"role": "user", "content": user_content},
         ],
     }
     data = http_json(
@@ -358,19 +667,17 @@ def classify_comment(text, api_key, model, base_url):
     except (KeyError, IndexError, TypeError):
         raise RuntimeError(f"Unexpected DeepSeek response: {json.dumps(data)[:600]}")
 
-    label = ""
+    parsed = {}
     try:
-        parsed = json.loads(content)
-        label = str(parsed.get("sentiment", "")).strip().lower()
-    except (json.JSONDecodeError, AttributeError):
+        value = json.loads(content)
+        if isinstance(value, dict):
+            parsed = value
+    except json.JSONDecodeError:
         pass
-    if label not in SENTIMENTS:
-        lower = content.lower()
-        for candidate in SENTIMENTS:
-            if candidate in lower:
-                label = candidate
-                break
-    return label if label in SENTIMENTS else "neutral"
+    return (
+        clamp_score(parsed.get("sentiment_score")),
+        clamp_score(parsed.get("constructiveness_score")),
+    )
 
 
 def org_text(text):
@@ -389,7 +696,7 @@ def write_org(comments, path, source):
         "#+TITLE: Held for review comments",
         f"#+DATE: {now}",
         f"#+SOURCE: {source}",
-        "#+STARTUP: showeverything",
+        "#+STARTUP: overview",
         "",
     ]
 
@@ -397,8 +704,7 @@ def write_org(comments, path, source):
         group = [c for c in comments if c["sentiment"] == sentiment]
         lines.append(f"* {sentiment} ({len(group)})")
         lines.append(":PROPERTIES:")
-        if sentiment == "negative":
-            lines.append(":VISIBILITY: folded")
+        lines.append(":VISIBILITY: all" if sentiment == "positive" else ":VISIBILITY: folded")
         lines.append(":END:")
         lines.append("")
         if not group:
@@ -410,7 +716,20 @@ def write_org(comments, path, source):
             lines.append(f"** {comment['author']} ({date})")
             lines.append(":PROPERTIES:")
             lines.append(f":COMMENT_ID: {comment['id']}")
+            lines.append(f":SENTIMENT_SCORE: {comment['sentiment_score']}")
+            lines.append(
+                f":CONSTRUCTIVENESS_SCORE: {comment['constructiveness_score']}"
+            )
+            if comment.get("video_id"):
+                lines.append(f":VIDEO_ID: {comment['video_id']}")
+            if comment.get("video_title"):
+                lines.append(f":VIDEO_TITLE: {comment['video_title']}")
             lines.append(":END:")
+            if comment.get("video_id"):
+                lines.append(
+                    f"Video: [[https://www.youtube.com/watch?v={comment['video_id']}]"
+                    f"[{comment['video_id']}]]"
+                )
             lines.append("#+begin_example")
             lines.append(org_text(comment["text"]))
             lines.append("#+end_example")
@@ -422,7 +741,7 @@ def write_org(comments, path, source):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Fetch held-for-review YouTube comments, classify sentiment via DeepSeek, write an org file."
+        description="Fetch held-for-review YouTube comments, rate them via DeepSeek, write an org file."
     )
     parser.add_argument("video_id", nargs="?", help="YouTube video ID (e.g. dQw4w9WgXcQ)")
     parser.add_argument(
@@ -431,8 +750,25 @@ def main():
         help='Authorize with Google and save a YouTube refresh token, then exit',
     )
     parser.add_argument(
+        "-c",
         "--channel-id",
         help="Fetch held-for-review comments across all videos of this channel (instead of VIDEO_ID)",
+    )
+    parser.add_argument(
+        "-a",
+        "--approve-comment",
+        dest="approve_comments",
+        action="append",
+        metavar="COMMENT_ID",
+        help="Approve comment(s), removing them from heldForReview; repeat or comma-separate IDs",
+    )
+    parser.add_argument(
+        "-r",
+        "--reject-comment",
+        dest="reject_comments",
+        action="append",
+        metavar="COMMENT_ID",
+        help="Reject comment(s), hiding them; repeat or comma-separate IDs",
     )
     parser.add_argument(
         "-o",
@@ -450,10 +786,43 @@ def main():
         default=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
         help="DeepSeek API base URL (default: https://api.deepseek.com)",
     )
+    parser.add_argument(
+        "--caption-lang",
+        default="",
+        metavar="LANG",
+        help="Prefer this caption language (e.g. en, de); default: first available track",
+    )
+    parser.add_argument(
+        "--no-transcript",
+        action="store_true",
+        help="Do not fetch or use video transcripts as rating context",
+    )
     args = parser.parse_args()
 
     if args.auth:
         run_auth_flow()
+        return
+
+    if args.approve_comments or args.reject_comments:
+        if args.approve_comments and args.reject_comments:
+            parser.error("use either --approve-comment or --reject-comment, not both")
+        if args.video_id or args.channel_id:
+            parser.error(
+                "use --approve-comment/--reject-comment without VIDEO_ID or --channel-id"
+            )
+        comment_ids = normalize_comment_ids(
+            args.approve_comments or args.reject_comments
+        )
+        if not comment_ids:
+            parser.error("provide at least one comment ID")
+        token = youtube_access_token()
+        try:
+            if args.approve_comments:
+                approve_comments(comment_ids, token)
+            else:
+                reject_comments(comment_ids, token)
+        except RuntimeError as error:
+            sys.exit(f"Failed to update comments: {error}")
         return
 
     if not args.video_id and not args.channel_id:
@@ -472,14 +841,46 @@ def main():
         sys.exit(f"Failed to fetch YouTube comments: {error}")
 
     print(f"Fetched {len(comments)} held-for-review comment(s).", file=sys.stderr)
-    for index, comment in enumerate(comments, 1):
-        print(f"[{index}/{len(comments)}] classifying...", file=sys.stderr)
+
+    titles = {}
+    if comments:
         try:
-            comment["sentiment"] = classify_comment(
-                comment["text"], api_key, args.model, args.base_url
+            titles = fetch_video_titles(
+                [comment.get("video_id", "") for comment in comments], token
             )
         except RuntimeError as error:
-            sys.exit(f"Failed to classify comment {comment['id']}: {error}")
+            print(f"Warning: could not fetch video titles: {error}", file=sys.stderr)
+    for comment in comments:
+        comment["video_title"] = titles.get(comment.get("video_id", ""), "")
+
+    transcripts = {}
+    if comments and not args.no_transcript:
+        transcripts = fetch_video_transcripts(
+            [comment.get("video_id", "") for comment in comments],
+            token,
+            args.caption_lang,
+        )
+    for comment in comments:
+        comment["transcript"] = transcripts.get(comment.get("video_id", ""), "")
+
+    for index, comment in enumerate(comments, 1):
+        print(f"[{index}/{len(comments)}] rating...", file=sys.stderr)
+        try:
+            sentiment_score, constructiveness_score = rate_comment(
+                comment["text"],
+                api_key,
+                args.model,
+                args.base_url,
+                comment["video_title"],
+                comment["transcript"],
+            )
+        except RuntimeError as error:
+            sys.exit(f"Failed to rate comment {comment['id']}: {error}")
+        comment["sentiment_score"] = sentiment_score
+        comment["constructiveness_score"] = constructiveness_score
+        comment["sentiment"] = category_from_scores(
+            sentiment_score, constructiveness_score
+        )
 
     source = (
         f"https://www.youtube.com/watch?v={args.video_id}"
