@@ -1,9 +1,10 @@
 # ytheld
 
-Fetch YouTube comments that are held for review, rate their sentiment and
-constructiveness with the DeepSeek API, and write the result to an org-mode
-file. When available, the video's transcript is fetched and used as context for
-the ratings.
+Fetch YouTube comments that are held for review, optionally rate their
+sentiment and constructiveness with the DeepSeek API, and write the result to an
+org-mode file. When available, the video's transcript is fetched and used as
+context for the ratings. Without `-o`, the script only counts and reports the
+held comments; it does not call DeepSeek or write a file.
 
 DeepSeek assigns each comment a sentiment score and a constructiveness score,
 each from 1 to 10 (1/1 is the worst possible comment, 10/10 the best). The
@@ -44,7 +45,8 @@ are no packages to install.
 - A Google Cloud project with the **YouTube Data API v3** enabled
 - An OAuth 2.0 client of type **Desktop app**, authorized with the
   `youtube.force-ssl` scope
-- A DeepSeek API key
+- A DeepSeek API key (only needed when writing a report with `-o`)
+- A local `mail` or `mailx` command for notifications
 
 The Google account you authorize must be able to manage the channel and
 moderate its comments. YouTube requires OAuth for `heldForReview`; an API key
@@ -70,8 +72,7 @@ skipped, and auto-generated captions are used when YouTube exposes them.
    export YOUTUBE_CLIENT_SECRET='your-client-secret'
    ```
 
-6. Authorize once. This is optional: the first normal run also starts the flow
-   automatically when no saved token exists.
+6. Authorize once:
 
    ```sh
    ./ytheld --auth
@@ -81,7 +82,9 @@ skipped, and auto-generated captions are used when YouTube exposes them.
    loopback address. After you approve access, it saves the refresh token to
    `~/.config/ytheld/refresh-token` (mode `0600`) and uses it on subsequent runs.
    The directory is `$XDG_CONFIG_HOME/ytheld` if `XDG_CONFIG_HOME` is set. To use
-   a token stored elsewhere, set `YOUTUBE_REFRESH_TOKEN`.
+   a token stored elsewhere, set `YOUTUBE_REFRESH_TOKEN`. Browser authorization
+   is never started automatically, so run `./ytheld --auth` explicitly before
+   using the systemd timer.
 
 If the OAuth consent screen is still in **Testing**, add your Google account as
 a test user. Refresh tokens for apps in testing mode expire after seven days;
@@ -100,8 +103,10 @@ export DEEPSEEK_API_KEY='your-key'
 
 ### 3. Run it
 
+Create a report (which also rates the comments) by passing `-o`:
+
 ```sh
-./ytheld VIDEO_ID
+./ytheld VIDEO_ID -o review.org
 ```
 
 For example:
@@ -114,17 +119,33 @@ To fetch held-for-review comments across all videos of a channel, use the
 channel ID instead:
 
 ```sh
-./ytheld --channel-id UCxxxxxxxxxxxxxxxxxxxxxx
+./ytheld --channel-id UCxxxxxxxxxxxxxxxxxxxxxx -o review.org
 ```
+
+For several channels, create `~/.config/ytheld/channels` as a plaintext file
+with one channel ID per line and run:
+
+```sh
+./ytheld -o review.org
+```
+
+That default file (or `.channels` in the same directory) is used when no
+`VIDEO_ID`, `-c`/`--channel-id`, or `-f`/`--channels-file` is given. Use `-f` to
+point at another file; the CLI option overrides the default. Blank lines and
+lines starting with `#` are ignored. Without `-o`, the script only counts held comments; see
+[Status and notifications](#status-and-notifications).
 
 ## Usage
 
 ```text
 ./ytheld --auth
-./ytheld VIDEO_ID
-./ytheld -c CHANNEL_ID
-./ytheld -a COMMENT_ID
-./ytheld -r COMMENT_ID
+./ytheld --video-id VIDEO_ID
+./ytheld --channel-id CHANNEL_ID
+./ytheld --output REPORT.org
+./ytheld --channels-file CHANNELS_FILE
+./ytheld --channels-file CHANNELS_FILE --output REPORT.org
+./ytheld --approve-comment COMMENT_ID
+./ytheld --reject-comment COMMENT_ID
 ```
 
 Copy a reviewed comment's `:COMMENT_ID:` from the org file to act on it.
@@ -137,12 +158,14 @@ IDs, and they need only the YouTube credentials—not `DEEPSEEK_API_KEY`.
 
 | Option | Description |
 | --- | --- |
-| `VIDEO_ID` | YouTube video ID to fetch comments for. Mutually exclusive with `-c`/`--channel-id`. |
+| `VIDEO_ID` | YouTube video ID to fetch comments for. Positional alternative to `--video-id`. |
+| `--video-id VIDEO_ID` | YouTube video ID to fetch comments for. Mutually exclusive with `-c`/`--channel-id`. |
 | `-c`, `--channel-id ID` | Fetch held-for-review comments across all videos of this channel. |
+| `-f`, `--channels-file FILE` | Read channel IDs from FILE, one per line; defaults to `~/.config/ytheld/channels` (or `.channels` there). |
 | `--auth` | Run the OAuth flow, save a refresh token, and exit. |
 | `-a`, `--approve-comment ID` | Approve comment(s), removing them from heldForReview. |
 | `-r`, `--reject-comment ID` | Reject comment(s), hiding them from the channel or video. |
-| `-o`, `--output FILE` | Output org file. Default: `held-for-review.org`. |
+| `-o`, `--output FILE` | Write the org report to FILE and rate the comments. Without it, only the status is reported. |
 | `--model NAME` | DeepSeek model. Default: `deepseek-chat`. |
 | `--base-url URL` | DeepSeek API base URL. Default: `https://api.deepseek.com`. |
 | `--caption-lang LANG` | Prefer captions in this language (for example `en` or `de`). Default: first available track. |
@@ -156,12 +179,28 @@ IDs, and they need only the YouTube credentials—not `DEEPSEEK_API_KEY`.
 | `YOUTUBE_CLIENT_SECRET` | Client secret of that OAuth client. Needed to refresh the token and to authorize. |
 | `YOUTUBE_REFRESH_TOKEN` | Optional explicit refresh token; overrides the saved token file. |
 | `YOUTUBE_ACCESS_TOKEN` | Optional; use a current access token directly instead of refreshing one. |
-| `DEEPSEEK_API_KEY` | DeepSeek API key. Required for rating. |
+| `DEEPSEEK_API_KEY` | DeepSeek API key. Required only when `-o` is used. |
 | `DEEPSEEK_MODEL` | Optional default for `--model`. |
 | `DEEPSEEK_BASE_URL` | Optional default for `--base-url`. |
 
 `YOUTUBE_ACCESS_TOKEN` takes precedence over the client ID/secret/refresh-token
 combination when both are set.
+
+## Status and notifications
+
+In fetch mode (`VIDEO_ID`, `-c`, or `-f`), the exit status is the number of held
+comments: 0 when there are none, 5 when there are five. Values above 255 are
+capped at 255. A fatal error also exits nonzero.
+
+If the count is non-zero, `ytheld` sends a local mail to the current Unix user
+using `mail` or `mailx`. The subject is `ytheld: N held comment(s)` and the body
+contains the count. No mail is sent for zero held comments, or for `--auth`,
+`-a`, and `-r`. If no mail command is available, a warning is printed and the
+exit status is still the held count.
+
+Without `-o`, `ytheld` stops after counting; it does not call DeepSeek or fetch
+video titles or transcripts. With `-o`, it rates the comments, writes the org
+file, and still exits with the held count.
 
 ## Output
 
@@ -193,23 +232,50 @@ is not interpreted. `#+STARTUP: overview` folds the top-level sections, then the
 per-section `:VISIBILITY:` properties open positive and keep neutral and negative
 folded. The `(N)` in each heading is the number of comments in that section.
 
+When using `-f`/`--channels-file`, each channel gets its own top-level heading
+using the channel title, with the channel ID in a property; the sentiment
+sections are nested under it:
+
+```org
+* Channel name
+:PROPERTIES:
+:CHANNEL_ID: UCxxxxxxxxxxxxxxxxxxxxxx
+:VISIBILITY: all
+:END:
+
+** positive (3)
+...
+** neutral (1)
+...
+** negative (2)
+...
+```
+
+Each channel's positive section is open at startup, and its neutral and negative
+sections are folded.
+
 ## How it works
 
 1. `ytheld` obtains a YouTube access token, either from `YOUTUBE_ACCESS_TOKEN`
    or by refreshing it with the client credentials and a refresh token from
    `YOUTUBE_REFRESH_TOKEN` or the saved token file. If no refresh token exists,
-   it runs the browser authorization flow first.
+   it exits and asks you to run `./ytheld --auth`; it never starts the browser
+   flow automatically.
 2. It pages through `commentThreads.list` with `moderationStatus=heldForReview`
-   for the requested video or channel, then looks up the title of each video.
-3. It looks up the caption tracks for each video with `captions.list`, chooses
-   one, and downloads it with `captions.download`.
-4. It sends each comment, its video title, and the transcript to DeepSeek and
-   asks for JSON containing a sentiment score and a constructiveness score,
-   both from 1 to 10. Missing or unparseable scores fall back to 5/5, which is
-   neutral.
-5. It combines the scores 50/50, rounds the result, assigns the comment to
-   `negative`, `neutral`, or `positive`, and writes the org-mode report with
-   both scores as properties.
+   for the requested video or channel, or for the channels in
+   `~/.config/ytheld/channels` when no target is given. With `-f` it repeats
+   this for every channel in the specified file. When `-o` is given, it also
+   uses `channels.list` to look up channel titles and looks up the title of each
+   video.
+3. When `-o` is given, it looks up the caption tracks for each video with
+   `captions.list`, chooses one, and downloads it with `captions.download`.
+4. When `-o` is given, it sends each comment, its video title, and the
+   transcript to DeepSeek and asks for JSON containing a sentiment score and a
+   constructiveness score, both from 1 to 10. Missing or unparseable scores fall
+   back to 5/5, which is neutral.
+5. When `-o` is given, it combines the scores 50/50, rounds the result, assigns
+   the comment to `negative`, `neutral`, or `positive`, and writes the org-mode
+   report with both scores as properties.
 
 Transcripts are truncated to 100,000 characters and are used only as rating
 context; they are not written to the org file. If a video has no accessible
@@ -221,6 +287,49 @@ low scores rather than defaulting short comments to neutral.
 `./ytheld --auth` uses the OAuth 2.0 Authorization Code flow with PKCE and a
 loopback redirect URI on `127.0.0.1`, which is why the OAuth client must be of
 type **Desktop app**.
+
+## Run hourly with systemd
+
+The repository includes `systemd/ytheld.service` and `systemd/ytheld.timer`. The
+timer runs the service every hour, and the service executes:
+
+```text
+ytheld --output ~/Sync/notes/held.org
+```
+
+The service uses the default channel list at
+`~/.config/ytheld/channels` (or `.channels` there). The unit uses
+`%h/code/ytheld/ytheld`; adjust the path if the repository is elsewhere.
+
+The service reads its credentials from `~/.config/ytheld/env` in systemd
+`EnvironmentFile` format (no `export`). Create that file with mode `0600`:
+
+```sh
+mkdir -p ~/.config/ytheld
+cat > ~/.config/ytheld/env <<'EOF'
+YOUTUBE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+YOUTUBE_CLIENT_SECRET=your-client-secret
+DEEPSEEK_API_KEY=your-key
+EOF
+chmod 600 ~/.config/ytheld/env
+```
+
+The saved refresh token in `~/.config/ytheld/refresh-token` is used
+automatically. Run `./ytheld --auth` once before enabling the timer so that file
+exists. Token refresh retries transient network errors with backoff (about 30
+seconds total), which covers network setup after resuming from sleep. Install
+and start the timer with:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp systemd/ytheld.service systemd/ytheld.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now ytheld.timer
+```
+
+Check it with `systemctl --user list-timers ytheld.timer` and
+`journalctl --user -u ytheld.service`. The service's `ExecStart` is prefixed with
+`-` so systemd does not treat the nonzero held-comment status as a failure.
 
 ## Security
 

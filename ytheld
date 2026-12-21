@@ -2,28 +2,42 @@
 # SPDX-FileCopyrightText: 2026 Reto Hubmann <https://github.com/steckerhalter>
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Fetch YouTube comments held for review, rate their sentiment and
-constructiveness with DeepSeek, and write the result to an org-mode file. Video
-transcripts are fetched when available and used as context for the ratings. The
-positive/neutral/negative category is derived from the weighted scores.
+constructiveness with DeepSeek, and optionally write the result to an org-mode
+file. Video transcripts are fetched when available and used as context for the
+ratings. The positive/neutral/negative category is derived from the weighted
+scores.
 
 Usage:
     ./ytheld --auth
     ./ytheld VIDEO_ID
+    ./ytheld --video-id VIDEO_ID
     ./ytheld --channel-id CHANNEL_ID
+    ./ytheld --output REPORT.org
+    ./ytheld --channels-file CHANNELS_FILE
+    ./ytheld --channels-file CHANNELS_FILE --output REPORT.org
     ./ytheld --approve-comment COMMENT_ID
     ./ytheld --reject-comment COMMENT_ID
 
+Without --output only the held-comment count is reported; no rating or org file
+is produced. The exit status is the number of held comments (0 when none, capped
+at 255). A local mail is sent to the current Unix user when the count is
+non-zero.
+
 Required environment:
-    DEEPSEEK_API_KEY       DeepSeek API key
+    DEEPSEEK_API_KEY       DeepSeek API key (only needed with --output)
 
 For YouTube, either set YOUTUBE_ACCESS_TOKEN (an access token with the
 youtube.force-ssl scope), or set YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET
 from a "Desktop app" OAuth client. In the latter case the script reads the
 refresh token from ~/.config/ytheld/refresh-token (or
 $XDG_CONFIG_HOME/ytheld/refresh-token) and refreshes it automatically. If no
-saved refresh token exists, the script runs the browser authorization flow and
-saves a new one. YOUTUBE_REFRESH_TOKEN can be used as an explicit override.
-`./ytheld --auth` runs that authorization flow directly.
+saved refresh token exists, run `./ytheld --auth`; the script never starts the
+browser authorization flow automatically. YOUTUBE_REFRESH_TOKEN can be used as
+an explicit override.
+
+Without a VIDEO_ID, --channel-id, or --channels-file, the script uses
+~/.config/ytheld/channels (or .channels there, or the corresponding
+$XDG_CONFIG_HOME path) when that file exists.
 
 Optional environment:
     DEEPSEEK_MODEL     (default: deepseek-chat)
@@ -33,6 +47,7 @@ Optional environment:
 import argparse
 import base64
 import datetime
+import getpass
 import hashlib
 import html
 import http.server
@@ -40,6 +55,8 @@ import json
 import os
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -56,6 +73,7 @@ NEUTRAL_MAX_SCORE = 7
 YOUTUBE_API = "https://www.googleapis.com/youtube/v3/commentThreads"
 YOUTUBE_COMMENTS_API = "https://www.googleapis.com/youtube/v3/comments"
 YOUTUBE_VIDEOS_API = "https://www.googleapis.com/youtube/v3/videos"
+YOUTUBE_CHANNELS_API = "https://www.googleapis.com/youtube/v3/channels"
 YOUTUBE_CAPTIONS_API = "https://www.googleapis.com/youtube/v3/captions"
 MAX_TRANSCRIPT_CHARS = 100_000
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -144,27 +162,51 @@ def http_no_content(url, method="POST", headers=None, timeout=60, retries=4):
     raise last_error
 
 
-def http_form_json(url, fields, timeout=60):
-    """POST application/x-www-form-urlencoded data and return decoded JSON."""
-    request = urllib.request.Request(
-        url,
-        data=urllib.parse.urlencode(fields).encode("utf-8"),
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", "replace")[:600]
-        raise RuntimeError(f"HTTP {error.code} for {url}: {detail}")
-    except urllib.error.URLError as error:
-        raise RuntimeError(f"Network error for {url}: {error}")
+def http_form_json(url, fields, timeout=60, retries=6):
+    """POST form-encoded data, retrying network and server errors with backoff."""
+    payload = urllib.parse.urlencode(fields).encode("utf-8")
+    last_error = None
+    for attempt in range(retries):
+        request = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:600]
+            last_error = RuntimeError(f"HTTP {error.code} for {url}: {detail}")
+            if error.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_error
+        except urllib.error.URLError as error:
+            last_error = RuntimeError(f"Network error for {url}: {error}")
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_error
+    raise last_error
+
+
+def config_dir():
+    config_home = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
+    return os.path.join(os.path.expanduser(config_home), "ytheld")
 
 
 def refresh_token_path():
-    config_home = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
-    return os.path.join(os.path.expanduser(config_home), "ytheld", "refresh-token")
+    return os.path.join(config_dir(), "refresh-token")
+
+
+def default_channels_file():
+    for name in ("channels", ".channels"):
+        path = os.path.join(config_dir(), name)
+        if os.path.isfile(path):
+            return path
+    return os.path.join(config_dir(), "channels")
 
 
 def read_saved_refresh_token():
@@ -219,17 +261,15 @@ def youtube_access_token():
     if not refresh_token:
         if not (client_id and client_secret):
             sys.exit(
-                "No YouTube refresh token found. Create an OAuth client of type "
-                '"Desktop app" in Google Cloud Console (with YouTube Data API v3 '
-                "enabled and the youtube.force-ssl scope), then set "
-                "YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET and rerun; the "
-                "script will authorize automatically."
+                "No YouTube refresh token found and YOUTUBE_CLIENT_ID/"
+                "YOUTUBE_CLIENT_SECRET are not set. Create an OAuth client of "
+                'type "Desktop app" with the youtube.force-ssl scope, set both '
+                "variables, and run `ytheld --auth`."
             )
-        print(
-            "No YouTube refresh token found; starting OAuth authorization...",
-            file=sys.stderr,
+        sys.exit(
+            "No YouTube refresh token found. Run `ytheld --auth` to authorize; "
+            "browser authorization is never started automatically."
         )
-        refresh_token = run_auth_flow()
 
     if not (client_id and client_secret):
         sys.exit(
@@ -361,6 +401,65 @@ def normalize_comment_ids(values):
     return comment_ids
 
 
+def read_channel_ids(path):
+    """Read one channel ID per line; ignore blank lines and # comments."""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError as error:
+        sys.exit(f"Failed to read channel list {path}: {error}")
+
+    channel_ids = []
+    for line in lines:
+        channel_id = line.strip()
+        if not channel_id or channel_id.startswith("#"):
+            continue
+        if channel_id not in channel_ids:
+            channel_ids.append(channel_id)
+    if not channel_ids:
+        sys.exit(f"No channel IDs found in {path}")
+    return channel_ids
+
+
+def send_local_mail(count):
+    """Notify the current Unix user about held comments via local mail."""
+    recipient = getpass.getuser()
+    noun = "comment" if count == 1 else "comments"
+    subject = f"ytheld: {count} held {noun}"
+    body = f"{count} held-for-review {noun} found.\n"
+    mail_command = shutil.which("mail") or shutil.which("mailx")
+    if not mail_command:
+        print(
+            "Warning: no 'mail' or 'mailx' command found; not sending notification.",
+            file=sys.stderr,
+        )
+        return
+    try:
+        result = subprocess.run(
+            [mail_command, "-s", subject, recipient],
+            input=body,
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Warning: failed to send local mail: {error}", file=sys.stderr)
+        return
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        print(f"Warning: failed to send local mail: {detail}", file=sys.stderr)
+
+
+def exit_with_held_count(count):
+    if count > 255:
+        print(
+            f"Warning: {count} held comments; exit status is capped at 255.",
+            file=sys.stderr,
+        )
+    sys.exit(min(count, 255))
+
+
 def set_moderation_status(comment_ids, moderation_status, token):
     for start in range(0, len(comment_ids), 50):
         chunk = comment_ids[start : start + 50]
@@ -437,6 +536,22 @@ def fetch_video_titles(video_ids, token):
         params = {"part": "snippet", "id": ",".join(chunk)}
         data = http_json(
             YOUTUBE_VIDEOS_API + "?" + urllib.parse.urlencode(params),
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        for item in data.get("items", []):
+            titles[item["id"]] = item.get("snippet", {}).get("title", "")
+    return titles
+
+
+def fetch_channel_titles(channel_ids, token):
+    """Map channel IDs to their titles using channels.list (up to 50 per request)."""
+    titles = {}
+    ids = sorted({channel_id for channel_id in channel_ids if channel_id})
+    for start in range(0, len(ids), 50):
+        chunk = ids[start : start + 50]
+        params = {"part": "snippet", "id": ",".join(chunk)}
+        data = http_json(
+            YOUTUBE_CHANNELS_API + "?" + urllib.parse.urlencode(params),
             headers={"Authorization": f"Bearer {token}"},
         )
         for item in data.get("items", []):
@@ -680,6 +795,57 @@ def rate_comment(
     )
 
 
+def prepare_comments(
+    comments,
+    token,
+    api_key,
+    model,
+    base_url,
+    caption_lang,
+    use_transcripts,
+):
+    """Add video titles, transcripts, scores, and categories to comments."""
+    titles = {}
+    if comments:
+        try:
+            titles = fetch_video_titles(
+                [comment.get("video_id", "") for comment in comments], token
+            )
+        except RuntimeError as error:
+            print(f"Warning: could not fetch video titles: {error}", file=sys.stderr)
+    for comment in comments:
+        comment["video_title"] = titles.get(comment.get("video_id", ""), "")
+
+    transcripts = {}
+    if comments and use_transcripts:
+        transcripts = fetch_video_transcripts(
+            [comment.get("video_id", "") for comment in comments],
+            token,
+            caption_lang,
+        )
+    for comment in comments:
+        comment["transcript"] = transcripts.get(comment.get("video_id", ""), "")
+
+    for index, comment in enumerate(comments, 1):
+        print(f"[{index}/{len(comments)}] rating...", file=sys.stderr)
+        try:
+            sentiment_score, constructiveness_score = rate_comment(
+                comment["text"],
+                api_key,
+                model,
+                base_url,
+                comment["video_title"],
+                comment["transcript"],
+            )
+        except RuntimeError as error:
+            sys.exit(f"Failed to rate comment {comment['id']}: {error}")
+        comment["sentiment_score"] = sentiment_score
+        comment["constructiveness_score"] = constructiveness_score
+        comment["sentiment"] = category_from_scores(
+            sentiment_score, constructiveness_score
+        )
+
+
 def org_text(text):
     """Protect comment text inside an org example block."""
     lines = []
@@ -690,9 +856,9 @@ def org_text(text):
     return "\n".join(lines) if lines else "(empty)"
 
 
-def write_org(comments, path, source):
+def org_header(source):
     now = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
-    lines = [
+    return [
         "#+TITLE: Held for review comments",
         f"#+DATE: {now}",
         f"#+SOURCE: {source}",
@@ -700,9 +866,13 @@ def write_org(comments, path, source):
         "",
     ]
 
+
+def append_sentiment_sections(lines, comments, level):
+    section_stars = "*" * level
+    comment_stars = "*" * (level + 1)
     for sentiment in SENTIMENTS:
         group = [c for c in comments if c["sentiment"] == sentiment]
-        lines.append(f"* {sentiment} ({len(group)})")
+        lines.append(f"{section_stars} {sentiment} ({len(group)})")
         lines.append(":PROPERTIES:")
         lines.append(":VISIBILITY: all" if sentiment == "positive" else ":VISIBILITY: folded")
         lines.append(":END:")
@@ -713,7 +883,7 @@ def write_org(comments, path, source):
             continue
         for comment in group:
             date = comment["published_at"][:10]
-            lines.append(f"** {comment['author']} ({date})")
+            lines.append(f"{comment_stars} {comment['author']} ({date})")
             lines.append(":PROPERTIES:")
             lines.append(f":COMMENT_ID: {comment['id']}")
             lines.append(f":SENTIMENT_SCORE: {comment['sentiment_score']}")
@@ -735,6 +905,26 @@ def write_org(comments, path, source):
             lines.append("#+end_example")
             lines.append("")
 
+
+def write_org(comments, path, source):
+    lines = org_header(source)
+    append_sentiment_sections(lines, comments, 1)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines).rstrip() + "\n")
+
+
+def write_org_channels(channels, path, source):
+    lines = org_header(source)
+    for channel in channels:
+        channel_id = channel["id"]
+        title = " ".join((channel.get("title") or channel_id).split())
+        lines.append(f"* {title or channel_id}")
+        lines.append(":PROPERTIES:")
+        lines.append(f":CHANNEL_ID: {channel_id}")
+        lines.append(":VISIBILITY: all")
+        lines.append(":END:")
+        lines.append("")
+        append_sentiment_sections(lines, channel["comments"], 2)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines).rstrip() + "\n")
 
@@ -745,6 +935,12 @@ def main():
     )
     parser.add_argument("video_id", nargs="?", help="YouTube video ID (e.g. dQw4w9WgXcQ)")
     parser.add_argument(
+        "--video-id",
+        dest="video_id_option",
+        metavar="VIDEO_ID",
+        help="YouTube video ID (alternative to the positional VIDEO_ID)",
+    )
+    parser.add_argument(
         "--auth",
         action="store_true",
         help='Authorize with Google and save a YouTube refresh token, then exit',
@@ -753,6 +949,12 @@ def main():
         "-c",
         "--channel-id",
         help="Fetch held-for-review comments across all videos of this channel (instead of VIDEO_ID)",
+    )
+    parser.add_argument(
+        "-f",
+        "--channels-file",
+        metavar="FILE",
+        help="Read channel IDs from FILE, one per line; defaults to ~/.config/ytheld/channels (or .channels there)",
     )
     parser.add_argument(
         "-a",
@@ -773,8 +975,8 @@ def main():
     parser.add_argument(
         "-o",
         "--output",
-        default="held-for-review.org",
-        help="Output org file (default: held-for-review.org)",
+        metavar="FILE",
+        help="Write the org report to FILE; without it, only print the status",
     )
     parser.add_argument(
         "--model",
@@ -799,6 +1001,11 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.video_id and args.video_id_option:
+        parser.error("provide VIDEO_ID positionally or with --video-id, not both")
+    if args.video_id_option:
+        args.video_id = args.video_id_option
+
     if args.auth:
         run_auth_flow()
         return
@@ -806,9 +1013,10 @@ def main():
     if args.approve_comments or args.reject_comments:
         if args.approve_comments and args.reject_comments:
             parser.error("use either --approve-comment or --reject-comment, not both")
-        if args.video_id or args.channel_id:
+        if args.video_id or args.channel_id or args.channels_file:
             parser.error(
-                "use --approve-comment/--reject-comment without VIDEO_ID or --channel-id"
+                "use --approve-comment/--reject-comment without VIDEO_ID, "
+                "--channel-id, or --channels-file"
             )
         comment_ids = normalize_comment_ids(
             args.approve_comments or args.reject_comments
@@ -825,80 +1033,116 @@ def main():
             sys.exit(f"Failed to update comments: {error}")
         return
 
-    if not args.video_id and not args.channel_id:
-        parser.error("provide a VIDEO_ID or --channel-id")
+    if args.channels_file and (args.video_id or args.channel_id):
+        parser.error("use --channels-file without VIDEO_ID or --channel-id")
     if args.video_id and args.channel_id:
         parser.error("use either VIDEO_ID or --channel-id, not both")
+    if not args.video_id and not args.channel_id and not args.channels_file:
+        default_channels = default_channels_file()
+        if os.path.isfile(default_channels):
+            args.channels_file = default_channels
+        else:
+            parser.error(
+                "provide a VIDEO_ID, --channel-id, or --channels-file "
+                f"(or create {default_channels})"
+            )
 
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
+    api_key = os.environ.get("DEEPSEEK_API_KEY") if args.output else None
+    if args.output and not api_key:
         sys.exit("Missing DEEPSEEK_API_KEY environment variable.")
     token = youtube_access_token()
 
-    try:
-        comments = fetch_held_comments(args.video_id, args.channel_id, token)
-    except RuntimeError as error:
-        sys.exit(f"Failed to fetch YouTube comments: {error}")
-
-    print(f"Fetched {len(comments)} held-for-review comment(s).", file=sys.stderr)
-
-    titles = {}
-    if comments:
-        try:
-            titles = fetch_video_titles(
-                [comment.get("video_id", "") for comment in comments], token
+    channels = None
+    if args.channels_file:
+        channel_ids = read_channel_ids(args.channels_file)
+        channel_titles = {}
+        if args.output:
+            try:
+                channel_titles = fetch_channel_titles(channel_ids, token)
+            except RuntimeError as error:
+                print(
+                    f"Warning: could not fetch channel titles: {error}",
+                    file=sys.stderr,
+                )
+        channels = []
+        all_comments = []
+        for channel_id in channel_ids:
+            try:
+                comments = fetch_held_comments(None, channel_id, token)
+            except RuntimeError as error:
+                sys.exit(
+                    f"Failed to fetch YouTube comments for {channel_id}: {error}"
+                )
+            print(
+                f"Fetched {len(comments)} held-for-review comment(s) "
+                f"for {channel_id}.",
+                file=sys.stderr,
             )
+            channels.append(
+                {
+                    "id": channel_id,
+                    "title": channel_titles.get(channel_id) or channel_id,
+                    "comments": comments,
+                }
+            )
+            all_comments.extend(comments)
+        print(
+            f"Fetched {len(all_comments)} held-for-review comment(s) "
+            f"across {len(channel_ids)} channel(s).",
+            file=sys.stderr,
+        )
+        source = f"channels file: {args.channels_file}"
+    else:
+        try:
+            comments = fetch_held_comments(args.video_id, args.channel_id, token)
         except RuntimeError as error:
-            print(f"Warning: could not fetch video titles: {error}", file=sys.stderr)
-    for comment in comments:
-        comment["video_title"] = titles.get(comment.get("video_id", ""), "")
+            sys.exit(f"Failed to fetch YouTube comments: {error}")
+        print(
+            f"Fetched {len(comments)} held-for-review comment(s).", file=sys.stderr
+        )
+        all_comments = comments
+        source = (
+            f"https://www.youtube.com/watch?v={args.video_id}"
+            if args.video_id
+            else f"channel: {args.channel_id}"
+        )
 
-    transcripts = {}
-    if comments and not args.no_transcript:
-        transcripts = fetch_video_transcripts(
-            [comment.get("video_id", "") for comment in comments],
+    held_count = len(all_comments)
+    if held_count:
+        send_local_mail(held_count)
+
+    if args.output:
+        prepare_comments(
+            all_comments,
             token,
+            api_key,
+            args.model,
+            args.base_url,
             args.caption_lang,
+            not args.no_transcript,
         )
-    for comment in comments:
-        comment["transcript"] = transcripts.get(comment.get("video_id", ""), "")
+        if channels is not None:
+            write_org_channels(channels, args.output, source)
+        else:
+            write_org(all_comments, args.output, source)
 
-    for index, comment in enumerate(comments, 1):
-        print(f"[{index}/{len(comments)}] rating...", file=sys.stderr)
-        try:
-            sentiment_score, constructiveness_score = rate_comment(
-                comment["text"],
-                api_key,
-                args.model,
-                args.base_url,
-                comment["video_title"],
-                comment["transcript"],
-            )
-        except RuntimeError as error:
-            sys.exit(f"Failed to rate comment {comment['id']}: {error}")
-        comment["sentiment_score"] = sentiment_score
-        comment["constructiveness_score"] = constructiveness_score
-        comment["sentiment"] = category_from_scores(
-            sentiment_score, constructiveness_score
+        counts = {
+            s: sum(1 for c in all_comments if c["sentiment"] == s)
+            for s in SENTIMENTS
+        }
+        print(
+            "Wrote {path} ({total} held-for-review comment(s): "
+            "positive {p}, neutral {n}, negative {g}).".format(
+                path=args.output,
+                total=held_count,
+                p=counts["positive"],
+                n=counts["neutral"],
+                g=counts["negative"],
+            ),
+            file=sys.stderr,
         )
 
-    source = (
-        f"https://www.youtube.com/watch?v={args.video_id}"
-        if args.video_id
-        else f"channel: {args.channel_id}"
-    )
-    write_org(comments, args.output, source)
-
-    counts = {s: sum(1 for c in comments if c["sentiment"] == s) for s in SENTIMENTS}
-    print(
-        "Wrote {path} (positive {p}, neutral {n}, negative {g}).".format(
-            path=args.output,
-            p=counts["positive"],
-            n=counts["neutral"],
-            g=counts["negative"],
-        ),
-        file=sys.stderr,
-    )
+    exit_with_held_count(held_count)
 
 
 if __name__ == "__main__":
