@@ -943,7 +943,7 @@ def org_header(source):
         "#+TITLE: Held for review comments",
         f"#+DATE: {now}",
         f"#+SOURCE: {source}",
-        "#+STARTUP: overview",
+        "#+STARTUP: overview nohidedrawers",
         "",
     ]
 
@@ -951,6 +951,7 @@ def org_header(source):
 def append_sentiment_sections(lines, comments, level):
     section_stars = "*" * level
     comment_stars = "*" * (level + 1)
+    body_stars = "*" * (level + 2)
     for sentiment in SENTIMENTS:
         group = [c for c in comments if c["sentiment"] == sentiment]
         lines.append(f"{section_stars} {sentiment} ({len(group)})")
@@ -981,6 +982,10 @@ def append_sentiment_sections(lines, comments, level):
                     f"Video: [[https://www.youtube.com/watch?v={comment['video_id']}]"
                     f"[{comment['video_id']}]]"
                 )
+            lines.append(f"{body_stars} comment")
+            lines.append(":PROPERTIES:")
+            lines.append(":VISIBILITY: folded")
+            lines.append(":END:")
             lines.append("#+begin_example")
             lines.append(org_text(comment["text"]))
             lines.append("#+end_example")

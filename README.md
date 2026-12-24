@@ -13,11 +13,13 @@ neutral, 8–10 positive.
 
 The report contains `positive`, `neutral`, and `negative` sections with the
 number of comments in each heading. At startup only the positive section is
-expanded; neutral and negative are folded, and negative is last:
+expanded; neutral and negative are folded, and negative is last. Each comment's
+text is under a folded `comment` child heading, so it must be unfolded
+explicitly:
 
 ```org
 #+TITLE: Held for review comments
-#+STARTUP: overview
+#+STARTUP: overview nohidedrawers
 
 * positive (4)
 :PROPERTIES:
@@ -227,13 +229,19 @@ comment ID, scores, video ID, video title, video link, and text:
 :VIDEO_TITLE: Example video title
 :END:
 Video: [[https://www.youtube.com/watch?v=dQw4w9WgXcQ][dQw4w9WgXcQ]]
+*** comment
+:PROPERTIES:
+:VISIBILITY: folded
+:END:
 #+begin_example
 Comment text goes here.
 #+end_example
 ```
 
-Comment text is placed in an example block so that org markup inside a comment
-is not interpreted. `#+STARTUP: overview` folds the top-level sections, then the
+Comment text is placed in an example block under a folded `comment` child
+heading, so org markup inside a comment is not interpreted and the text stays
+hidden until that child heading is unfolded. `#+STARTUP: overview nohidedrawers`
+folds the top-level sections while keeping property drawers visible; the
 per-section `:VISIBILITY:` properties open positive and keep neutral and negative
 folded. The `(N)` in each heading is the number of comments in that section.
 
@@ -256,8 +264,9 @@ sections are nested under it:
 ...
 ```
 
-Each channel's positive section is open at startup, and its neutral and negative
-sections are folded.
+Each channel's positive section is open at startup, its neutral and negative
+sections are folded, and each comment's text remains folded under its `comment`
+child heading.
 
 ## How it works
 
