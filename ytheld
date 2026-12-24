@@ -20,8 +20,8 @@ Usage:
 
 Without --output only the held-comment count is reported; no rating or org file
 is produced. The exit status is the number of held comments (0 when none, capped
-at 255). A local mail is sent to the current Unix user when the count is
-non-zero.
+at 255). A local mail is sent to the current Unix user only when the target's
+set of held comments changes.
 
 Required environment:
     DEEPSEEK_API_KEY       DeepSeek API key (only needed with --output)
@@ -421,6 +421,85 @@ def read_channel_ids(path):
     return channel_ids
 
 
+def state_file_path():
+    return os.path.join(config_dir(), "state.json")
+
+
+def load_notification_state():
+    path = state_file_path()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            state = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as error:
+        print(
+            f"Warning: could not read notification state from {path}: {error}",
+            file=sys.stderr,
+        )
+        return {}
+    if not isinstance(state, dict):
+        print(
+            f"Warning: ignoring invalid notification state in {path}.",
+            file=sys.stderr,
+        )
+        return {}
+    return state
+
+
+def save_notification_state(state):
+    path = state_file_path()
+    directory = os.path.dirname(path)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.chmod(path, 0o600)
+    except OSError as error:
+        print(
+            f"Warning: could not save notification state to {path}: {error}",
+            file=sys.stderr,
+        )
+
+
+def notification_target_key(args):
+    if args.channels_file:
+        path = os.path.abspath(os.path.expanduser(args.channels_file))
+        return "channels:" + path
+    if args.channel_id:
+        return "channel:" + args.channel_id
+    return "video:" + (args.video_id or "")
+
+
+def notify_if_changed(comments, target_key):
+    """Send local mail only when the target's held-comment set changes."""
+    comment_ids = sorted(
+        {str(comment["id"]) for comment in comments if comment.get("id")}
+    )
+    state = load_notification_state()
+    stored = state.get(target_key)
+    previous_ids = (
+        sorted({str(comment_id) for comment_id in stored if comment_id})
+        if isinstance(stored, list)
+        else []
+    )
+
+    if not comments:
+        if state.get(target_key) != []:
+            state[target_key] = []
+            save_notification_state(state)
+        return
+
+    if comment_ids == previous_ids:
+        return
+    if send_local_mail(len(comments)):
+        state[target_key] = comment_ids
+        save_notification_state(state)
+
+
 def send_local_mail(count):
     """Notify the current Unix user about held comments via local mail."""
     recipient = getpass.getuser()
@@ -433,7 +512,7 @@ def send_local_mail(count):
             "Warning: no 'mail' or 'mailx' command found; not sending notification.",
             file=sys.stderr,
         )
-        return
+        return False
     try:
         result = subprocess.run(
             [mail_command, "-s", subject, recipient],
@@ -445,10 +524,12 @@ def send_local_mail(count):
         )
     except (OSError, subprocess.SubprocessError) as error:
         print(f"Warning: failed to send local mail: {error}", file=sys.stderr)
-        return
+        return False
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
         print(f"Warning: failed to send local mail: {detail}", file=sys.stderr)
+        return False
+    return True
 
 
 def exit_with_held_count(count):
@@ -1108,8 +1189,7 @@ def main():
         )
 
     held_count = len(all_comments)
-    if held_count:
-        send_local_mail(held_count)
+    notify_if_changed(all_comments, notification_target_key(args))
 
     if args.output:
         prepare_comments(

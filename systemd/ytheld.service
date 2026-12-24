@@ -1,0 +1,9 @@
+[Unit]
+Description=Fetch held-for-review YouTube comments
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/ytheld/env
+# Uses ~/.config/ytheld/channels. The leading "-" makes systemd ignore the
+# nonzero exit status that reports the number of held comments.
+ExecStart=-%h/code/ytheld/ytheld --output %h/Sync/notes/held.org

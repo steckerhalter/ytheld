@@ -192,11 +192,16 @@ In fetch mode (`VIDEO_ID`, `-c`, or `-f`), the exit status is the number of held
 comments: 0 when there are none, 5 when there are five. Values above 255 are
 capped at 255. A fatal error also exits nonzero.
 
-If the count is non-zero, `ytheld` sends a local mail to the current Unix user
-using `mail` or `mailx`. The subject is `ytheld: N held comment(s)` and the body
-contains the count. No mail is sent for zero held comments, or for `--auth`,
-`-a`, and `-r`. If no mail command is available, a warning is printed and the
-exit status is still the held count.
+`ytheld` remembers, per target (video, channel, or channels file), the
+held-comment IDs it last notified in `~/.config/ytheld/state.json` (mode
+`0600`). It sends a local mail to the current Unix user using `mail` or `mailx`
+only when that set changes; the subject is `ytheld: N held comment(s)` and the
+body contains the count. No mail is sent when the set is unchanged, when there
+are no held comments, or for `--auth`, `-a`, and `-r`. The state is updated
+after a successful mail delivery, so a failed send is retried on the next run;
+an empty held set clears the target's entry. If no mail command is available, a
+warning is printed and the exit status is still the held count. Delete the state
+file to force the next run to notify again.
 
 Without `-o`, `ytheld` stops after counting; it does not call DeepSeek or fetch
 video titles or transcripts. With `-o`, it rates the comments, writes the org
@@ -337,8 +342,10 @@ Held-for-review comments are not public, and access tokens, refresh tokens, and
 API keys grant access to your channel and DeepSeek account. Do not commit any of
 these credentials or generated `.org` reports to version control. The saved
 refresh token lives outside the repository at
-`~/.config/ytheld/refresh-token` with mode `0600`. The included `.gitignore`
-excludes the default report file and common local environment and cache files.
+`~/.config/ytheld/refresh-token` with mode `0600`; the notification state with
+held comment IDs lives at `~/.config/ytheld/state.json` with mode `0600`. The
+included `.gitignore` excludes the default report file and common local
+environment and cache files.
 
 ## License
 
